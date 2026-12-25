@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 from dataclasses import dataclass
@@ -94,8 +95,31 @@ def ffmpeg_path() -> str:
     return path
 
 
+def ffmpeg_threads() -> int:
+    """Threads per FFmpeg stage (FFMPEG_THREADS, default 1)."""
+    try:
+        return max(1, int(os.environ.get("FFMPEG_THREADS", "1")))
+    except ValueError:
+        return 1
+
+
+def limit_ffmpeg(args: list[str]) -> list[str]:
+    """Cap FFmpeg's threads. Left alone it starts a set for every core of the HOST, for every input, and each thread keeps
+    its own frames: the overlay step then needs over 500 MB, which kills a 512 MB server just as the ad is finishing."""
+    if len(args) < 2 or Path(args[0]).stem.lower() != "ffmpeg" or "-i" not in args:
+        return args
+    count = str(ffmpeg_threads())
+    limited = [args[0], "-filter_threads", count, "-filter_complex_threads", count]
+    for item in args[1:-1]:
+        if item == "-i":
+            limited += ["-threads", count]
+        limited.append(item)
+    return [*limited, "-threads", count, args[-1]]
+
+
 async def run_tool(args: list[str], timeout: float) -> tuple[str, str]:
     """Run a command without a shell; kill it on timeout. Returns (stdout, stderr) or raises VideoError."""
+    args = limit_ffmpeg(args)
     try:
         process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     except OSError as exc:
