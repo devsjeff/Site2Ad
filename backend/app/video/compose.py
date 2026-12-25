@@ -216,6 +216,8 @@ def loop_filter(clip_seconds: float, total_seconds: float, size: tuple[int, int]
 
 
 VIDEO_CODEC = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p", "-r", str(FPS)]
+# The join and the parts are read once more by the next step, so they are written with little compression: less memory and CPU.
+FAST_CODEC = ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "17", "-pix_fmt", "yuv420p", "-r", str(FPS)]
 AUDIO_CODEC = ["-c:a", "aac", "-b:a", "128k", "-ar", str(AUDIO_RATE), "-ac", "2"]
 SILENCE = ["-f", "lavfi", "-i", f"anullsrc=r={AUDIO_RATE}:cl=stereo"]
 
@@ -285,9 +287,19 @@ async def render_segment(
     return ComposedSegment(segment.kind, segment.source, round(seconds, 2))
 
 
+def part_starts(durations: list[float], look: Look = DEFAULT_LOOK) -> list[float]:
+    """When each part starts in the joined ad: every transition overlaps the end of the part before it."""
+    starts, elapsed = [0.0], durations[0]
+    for index in range(1, len(durations)):
+        start = elapsed - min(look.transition_seconds, durations[index - 1] / 2, durations[index] / 2)
+        starts.append(start)
+        elapsed = start + durations[index]
+    return starts
+
+
 def transition_graph(durations: list[float], with_audio: bool, look: Look = DEFAULT_LOOK) -> str:
     """Join parts with a different xfade transition at each cut (and audio crossfades), as one filter graph."""
-    graph = [f"[{i}:v:0]fps={FPS},settb=AVTB,format=yuv420p[p{i}]" for i in range(len(durations))]
+    graph = [f"[{i}:v:0]setpts=PTS-STARTPTS,fps={FPS},settb=AVTB,format=yuv420p[p{i}]" for i in range(len(durations))]
     previous, elapsed = "p0", durations[0]
     for index in range(1, len(durations)):
         overlap = min(look.transition_seconds, durations[index - 1] / 2, durations[index] / 2)
@@ -297,10 +309,11 @@ def transition_graph(durations: list[float], with_audio: bool, look: Look = DEFA
         previous, elapsed = f"x{index}", offset + durations[index]
     graph.append(f"[{previous}]format=yuv420p[v]")
     if with_audio:
-        audio = "0:a:0"
+        graph += [f"[{i}:a:0]asetpts=PTS-STARTPTS[a{i}]" for i in range(len(durations))]
+        audio = "a0"
         for index in range(1, len(durations)):
             overlap = min(look.transition_seconds, durations[index - 1] / 2, durations[index] / 2)
-            graph.append(f"[{audio}][{index}:a:0]acrossfade=d={overlap:.3f}[ax{index}]")
+            graph.append(f"[{audio}][a{index}]acrossfade=d={overlap:.3f}[ax{index}]")
             audio = f"ax{index}"
         graph.append(f"[{audio}]anull[a]")
     return ";".join(graph)
@@ -348,11 +361,13 @@ async def compose(
         else:
             durations = [(await probe_media(part)).duration for part in parts]
             args = [ffmpeg, "-y", "-loglevel", "error"]
-            for part in parts:
-                args += ["-i", str(part)]
+            for part, start in zip(parts, part_starts(durations, look)):
+                # tell FFmpeg when each part begins: otherwise it decodes every part at once and keeps the later ones waiting
+                # in memory, about 390 MB for a 15 second 720p ad
+                args += ["-itsoffset", f"{start:.3f}", "-i", str(part)]
             args += ["-filter_complex", transition_graph(durations, with_audio, look), "-map", "[v]"]
             args += ["-map", "[a]", *AUDIO_CODEC] if with_audio else ["-an"]
-            args += [*VIDEO_CODEC, "-movflags", "+faststart", str(out)]
+            args += [*FAST_CODEC, "-movflags", "+faststart", str(out)]
             await run_tool(args, timeout=max(120.0, sum(durations) * 8))
         info = await probe_media(out)
         return ComposeResult(out, info.duration, info.has_audio, composed, info.width, info.height)

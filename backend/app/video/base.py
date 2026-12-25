@@ -117,11 +117,28 @@ def limit_ffmpeg(args: list[str]) -> list[str]:
     return [*limited, "-threads", count, args[-1]]
 
 
+def be_polite(args: list[str]) -> list[str]:
+    """Run FFmpeg at low priority, so the server still answers and website scans still finish while an ad is being made."""
+    nice = shutil.which("nice") if Path(args[0]).stem.lower() == "ffmpeg" else None
+    return [nice, "-n", "10", *args] if nice else args
+
+
+def slow_server_timeout(timeout: float) -> float:
+    """The limits are written for a normal computer. A small cloud server has a fraction of a CPU core, so allow it
+    FFMPEG_PATIENCE times longer (default 4): a slow ad is better than none, and a stuck FFmpeg is still stopped."""
+    try:
+        return timeout * max(1.0, float(os.environ.get("FFMPEG_PATIENCE", "4")))
+    except ValueError:
+        return timeout * 4
+
+
 async def run_tool(args: list[str], timeout: float) -> tuple[str, str]:
     """Run a command without a shell; kill it on timeout. Returns (stdout, stderr) or raises VideoError."""
     args = limit_ffmpeg(args)
+    if Path(args[0]).stem.lower() == "ffmpeg":
+        timeout = slow_server_timeout(timeout)
     try:
-        process = await asyncio.create_subprocess_exec(*args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
+        process = await asyncio.create_subprocess_exec(*be_polite(args), stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     except OSError as exc:
         raise VideoError(f"Could not start {Path(args[0]).name}: {exc.strerror or exc}") from None
     try:
