@@ -19,3 +19,13 @@ def test_the_cap_can_be_raised_and_other_tools_are_untouched(monkeypatch):
     assert limit_ffmpeg(probe) == probe
     monkeypatch.setenv("FFMPEG_THREADS", "many")
     assert limit_ffmpeg(["ffmpeg", "-i", "a.mp4", "out.mp4"])[-2] == "1"
+
+
+def test_overlay_pictures_are_read_once_not_decoded_ahead(tmp_path):
+    """A "-loop 1" input per picture made FFmpeg 7 hold hundreds of MB and killed the server at 90%."""
+    from app.video.finalize import OverlaySpec, animated_overlay_args, render_layers
+
+    layers, _ = render_layers(854, 480, OverlaySpec(name="Shop", cta="Call", captions=["One", "Two"]), tmp_path / "layers", 15.0)
+    args = animated_overlay_args(tmp_path / "in.mp4", layers, 15.0, tmp_path / "out.mp4")
+    assert "-loop" not in args
+    assert " ".join(args).count("loop=loop=371:size=1") == len(layers)

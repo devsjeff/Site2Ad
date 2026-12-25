@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import shutil
 import sys
@@ -474,13 +475,15 @@ def animated_overlay_args(src: Path, layers: list[OverlayLayer], duration: float
     """FFmpeg arguments that fade and slide each layer into place over the video (logo, panel, QR, then the CTA)."""
     args = [ffmpeg_path(), "-y", "-loglevel", "error", "-i", str(src)]
     for layer in layers:
-        # every looping picture is capped to the video's length: endless inputs make FFmpeg stall when there are several of them
-        args += ["-loop", "1", "-framerate", "24", "-t", f"{duration + 0.5:.3f}", "-i", str(layer.path)]
+        # read once and repeated inside the graph: a "-loop 1" input is decoded ahead of the video and FFmpeg 7 keeps every
+        # copy, which alone needs several hundred MB
+        args += ["-framerate", "24", "-i", str(layer.path)]
+    repeats = math.ceil((duration + 0.5) * 24) - 1  # capped to the video's length: endless inputs make FFmpeg stall
     graph: list[str] = []
     previous = "0:v"
     for index, layer in enumerate(layers, start=1):
         fade_out = f",fade=t=out:st={layer.end:.3f}:d=0.3:alpha=1" if layer.end is not None else ""
-        graph.append(f"[{index}:v]format=rgba,fade=t=in:st={layer.start}:d={layer.duration}:alpha=1{fade_out}[l{index}]")
+        graph.append(f"[{index}:v]format=rgba,loop=loop={repeats}:size=1,setpts=N/(24*TB),fade=t=in:st={layer.start}:d={layer.duration}:alpha=1{fade_out}[l{index}]")
         x = f"{layer.x}-{layer.dx}*{_ease(layer)}" if layer.dx else str(layer.x)
         y = f"{layer.y}+{layer.dy}*{_ease(layer)}" if layer.dy else str(layer.y)
         if layer.attention_at is not None:
