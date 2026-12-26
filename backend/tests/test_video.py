@@ -502,3 +502,50 @@ def test_overlay_motions_spring_overshoot_and_attention_bounce(tmp_path):
     assert len({(c.dx > 0, c.dx < 0, c.dy > 0) for c in captions}) == 3  # three different entry directions
     args = " ".join(animated_overlay_args(tmp_path / "in.mp4", layers, 12.0, tmp_path / "out.mp4"))
     assert "exp(-7*" in args and "sin(PI*" in args and "abs(sin(9*" in args
+
+
+@pytest.mark.parametrize("size", [(854, 480), (1280, 720), (480, 854), (720, 720)])
+def test_captions_never_cover_the_logo(tmp_path, size):
+    """A wide logo in the corner stays fully visible, also while captions slide in, and no caption leaves the frame."""
+    from app.video.finalize import OverlaySpec, render_layers
+
+    Image.new("RGBA", (500, 130), (200, 30, 30, 255)).save(tmp_path / "logo.png")
+    captions = ["Hot masala tea for your chai cravings every day", "Satisfy your chai cravings at Chaayos", "Say hello to Chaayos"]
+    layers, _ = render_layers(*size, OverlaySpec(name="Chaayos", logo_path=tmp_path / "logo.png", captions=captions), tmp_path / "l", 15.0)
+    logo = next(layer for layer in layers if layer.kind == "logo")
+    with Image.open(logo.path) as image:
+        logo_right, logo_bottom = logo.x + image.width, logo.y + image.height
+    shown = [layer for layer in layers if layer.kind == "caption"]
+    assert len(shown) == 3
+    for caption in shown:
+        with Image.open(caption.path) as image:
+            assert caption.x + image.width <= size[0]
+        first_x = caption.x - max(0, caption.dx)  # where a slide from the left begins
+        assert first_x >= logo_right or caption.y >= logo_bottom
+
+
+def test_captions_stay_centred_without_a_logo(tmp_path):
+    """Nothing in the corner: the caption sits in the middle, as before."""
+    from app.video.finalize import OverlaySpec, render_layers
+
+    layers, _ = render_layers(854, 480, OverlaySpec(captions=["Fresh coffee"]), tmp_path, 10.0)
+    with Image.open(layers[0].path) as image:
+        assert layers[0].x == (854 - image.width) // 2
+
+
+def test_logo_plate_contrasts_with_the_logo():
+    """White artwork gets a dark box; dark, coloured and mostly dark artwork keeps the white one."""
+    from app.video.finalize import DARK_PLATE, LIGHT_PLATE, logo_plate
+
+    def artwork(colour, extra=None):
+        image = Image.new("RGBA", (200, 80), (0, 0, 0, 0))
+        image.paste(colour, (20, 20, 180, 60))
+        if extra:
+            image.paste(extra, (20, 20, 50, 60))
+        return image
+
+    assert logo_plate(artwork((255, 255, 255, 255))) == DARK_PLATE
+    assert logo_plate(artwork((255, 255, 255, 255), (220, 30, 30, 255))) == DARK_PLATE
+    assert logo_plate(artwork((10, 10, 10, 255))) == LIGHT_PLATE
+    assert logo_plate(artwork((0, 110, 60, 255))) == LIGHT_PLATE
+    assert logo_plate(artwork((10, 10, 10, 255), (255, 255, 255, 255))) == LIGHT_PLATE

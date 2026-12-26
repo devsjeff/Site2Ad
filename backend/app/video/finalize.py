@@ -259,6 +259,23 @@ def _save_layer(image: Image.Image, folder: Path, kind: str) -> Path:
     return path
 
 
+LIGHT_PLATE = (255, 255, 255, 215)
+DARK_PLATE = (22, 24, 30, 225)
+
+
+def logo_plate(logo: Image.Image) -> Colour:
+    """The box colour behind a logo: white, or dark when more of the logo would vanish on white than on dark."""
+    small = logo.convert("RGBA").resize((64, 64), Image.Resampling.BILINEAR)
+    lost_on_light = lost_on_dark = 0
+    for r, g, b, alpha in small.getdata():
+        if alpha < 128:  # see-through: the plate itself shows here
+            continue
+        brightness = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        lost_on_light += brightness > 200
+        lost_on_dark += brightness < 60
+    return DARK_PLATE if lost_on_light > lost_on_dark else LIGHT_PLATE
+
+
 def render_layers(
     width: int, height: int, spec: OverlaySpec, folder: Path, duration: float = 0.0,
 ) -> tuple[list[OverlayLayer], list[str]]:
@@ -364,13 +381,18 @@ def render_layers(
             logo.thumbnail((round(width * 0.22), round(height * 0.14)), Image.Resampling.LANCZOS)
             backing = max(6, round(unit * 0.015))
             tile = Image.new("RGBA", (logo.width + 2 * backing, logo.height + 2 * backing), (0, 0, 0, 0))
-            ImageDraw.Draw(tile).rounded_rectangle((0, 0, tile.width - 1, tile.height - 1), radius=10, fill=(255, 255, 255, 215))
+            ImageDraw.Draw(tile).rounded_rectangle((0, 0, tile.width - 1, tile.height - 1), radius=10, fill=logo_plate(logo))
             tile.alpha_composite(logo, (backing, backing))
             layers.append(OverlayLayer("logo", _save_layer(tile, folder, "logo"), margin, margin, 0.2, 0.55, dy=-round(unit * 0.04), motion="spring"))
         except (OSError, ValueError):
             warnings.append("The logo could not be read and was skipped.")
     if spec.captions:
-        layers += _caption_layers(width, height, spec, folder, unit, margin, pad, duration)
+        logo_layer = next((layer for layer in layers if layer.kind == "logo"), None)
+        logo_size = (0, 0)
+        if logo_layer:
+            with Image.open(logo_layer.path) as tile:
+                logo_size = tile.size
+        layers += _caption_layers(width, height, spec, folder, unit, margin, pad, duration, logo_size)
     return layers, warnings
 
 
@@ -399,11 +421,23 @@ def caption_schedule(count: int, duration: float) -> list[tuple[float, float]]:
 
 def _caption_layers(
     width: int, height: int, spec: OverlaySpec, folder: Path, unit: int, margin: int, pad: int, duration: float = 0.0,
+    logo_size: tuple[int, int] = (0, 0),
 ) -> list[OverlayLayer]:
-    """One layer per caption, top-centre, each sliding up in turn and fading out before the next (the ad 'speaks' visually)."""
+    """One layer per caption, top-centre, each sliding up in turn and fading out before the next (the ad 'speaks' visually).
+
+    With a logo in the top-left corner, captions keep clear of it: beside it on wide videos, below it on tall ones.
+    """
     layers: list[OverlayLayer] = []
     measure = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     max_width = round(width * 0.82)
+    left, top = 0, margin + round(unit * 0.02)  # captions stay right of `left`
+    gap = max(8, round(unit * 0.025))
+    beside_logo = bool(logo_size[0]) and width > height
+    if beside_logo:
+        left = margin + logo_size[0] + gap
+        max_width = min(max_width, width - margin - left)
+    elif logo_size[0]:
+        top = margin + logo_size[1] + gap
     # only as many messages as can be read: each stays on screen for at least CAPTION_SECONDS
     captions = visible_captions(spec.captions, duration)
     schedule = caption_schedule(len(captions), duration)
@@ -411,6 +445,11 @@ def _caption_layers(
         size = round(unit * (0.075 if index == 0 else 0.062))
         font = load_font(max(14, size), True, caption, spec.font_path)
         lines = wrap_text(measure, caption, font, max_width - 2 * pad, 2)
+        smallest = round(size * 0.75)
+        while lines[-1].endswith("…") and not caption.rstrip().endswith("…") and size > smallest:  # smaller type beats a cut-off message
+            size -= 1
+            font = load_font(max(14, size), True, caption, spec.font_path)
+            lines = wrap_text(measure, caption, font, max_width - 2 * pad, 2)
         line_h = round(max(14, size) * 1.2)
         text_w = round(max(measure.textlength(line, font=font) for line in lines))
         box = Image.new("RGBA", (text_w + 2 * pad, len(lines) * line_h + pad + pad // 2), (0, 0, 0, 0))
@@ -431,9 +470,12 @@ def _caption_layers(
         # captions share the whole ad (a message on screen at all times); the last one stays to the end
         count = len(captions)
         start, finish = schedule[index]
+        slide = (0, round(unit * 0.12), -round(unit * 0.12))[index % 3]
+        if beside_logo and slide > 0:  # would slide in across the logo
+            slide = round(unit * 0.06) * -1
         layers.append(OverlayLayer(
-            "caption", _save_layer(box, folder, f"caption-{index}"), (width - box.width) // 2, margin + round(unit * 0.02),
-            start, 0.5, dx=(0, round(unit * 0.12), -round(unit * 0.12))[index % 3], dy=round(unit * 0.05) if index % 3 == 0 else 0,
+            "caption", _save_layer(box, folder, f"caption-{index}"), max(left, (width - box.width) // 2), top,
+            start, 0.5, dx=slide, dy=round(unit * 0.05) if index % 3 == 0 else 0,
             end=None if index == count - 1 else finish - 0.25, motion="overshoot",
         ))
     return layers
